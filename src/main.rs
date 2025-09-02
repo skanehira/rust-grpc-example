@@ -1,7 +1,11 @@
+use opentelemetry::trace::TracerProvider as _;
+use opentelemetry_otlp::WithExportConfig;
+use opentelemetry_sdk::Resource;
 use sqlx::PgPool;
 use std::net::SocketAddr;
 use tonic::{Request, Response, Status, transport::Server};
 use tonic_reflection::server::Builder;
+use tracing_subscriber::prelude::*;
 
 type Error = Box<dyn std::error::Error + Send + Sync + 'static>;
 
@@ -17,6 +21,7 @@ pub struct MyGreeterService {
 
 #[tonic::async_trait]
 impl GreeterService for MyGreeterService {
+    #[tracing::instrument(skip(self))]
     async fn say_hello(
         &self,
         request: Request<SayHelloRequest>,
@@ -29,8 +34,7 @@ impl GreeterService for MyGreeterService {
             .map_err(|e| Status::internal(format!("Database error: {e}")))?;
         let db_version = row.version.unwrap_or_default();
 
-        tracing::info!("Database version: {}", db_version);
-        tracing::info!("Received request for: {}", name);
+        tracing::info!(user_name = %name, db_version = %db_version, "Processing SayHello request");
 
         let message = format!("Hello, {name}! Connected to: {db_version}");
         let response = SayHelloResponse { message };
@@ -38,16 +42,49 @@ impl GreeterService for MyGreeterService {
     }
 }
 
+async fn init_telemetry() -> Result<(), Error> {
+    let otlp_endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
+        .unwrap_or_else(|_| "http://localhost:4317".to_string());
+
+    let otlp_exporter = opentelemetry_otlp::SpanExporter::builder()
+        .with_tonic()
+        .with_endpoint(otlp_endpoint)
+        .build()?;
+
+    let tracer_provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_batch_exporter(otlp_exporter)
+        .with_resource(
+            Resource::builder()
+                .with_service_name("rust-grpc-example")
+                .build(),
+        )
+        .build();
+
+    let tracer = tracer_provider.tracer("rust-grpc-example");
+
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_target(false)
+                .compact(),
+        )
+        .with(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with(tracing_opentelemetry::layer().with_tracer(tracer))
+        .init();
+
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     // Load environment variables from .env file
     dotenvy::dotenv().ok();
 
-    tracing_subscriber::fmt()
-        .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into()))
-        .with_target(false)
-        .compact()
-        .init();
+    // Initialize telemetry
+    init_telemetry().await?;
 
     // Database connection
     let database_url = std::env::var("DATABASE_URL")
